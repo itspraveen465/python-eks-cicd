@@ -1,10 +1,10 @@
 pipeline {
     agent { label 'ROBOSHOP' }   // agent with Python 3, Docker, AWS CLI and git
 
-    parameters {
+    /* parameters {
         string(name: 'AWS_REGION', defaultValue: 'us-west-2', description: 'AWS region for ECR')
         string(name: 'ECR_REPO',   defaultValue: 'myapp',     description: 'ECR repository name')
-    }
+    } */
 
     options {
         timestamps()
