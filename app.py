@@ -14,7 +14,7 @@ def home():
 @app.route("/health")
 def health():
     return jsonify({
-        "status": "healthy"
+        "status": "health"
     }), 200
 
 if __name__ == "__main__":
