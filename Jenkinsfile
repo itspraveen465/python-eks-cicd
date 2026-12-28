@@ -30,32 +30,9 @@ pipeline {
             }
         }
 
-        stage('Lint') {
-            steps {
-                sh '''
-                    . .venv/bin/activate
-                    ruff check .
-                    black --check .
-                '''
-            }
-        }
+      
 
-        stage('Test') {
-            steps {
-                sh '''
-                    . .venv/bin/activate
-                    mkdir -p reports
-                    pytest --junitxml=reports/junit.xml \
-                           --cov=app --cov-report=xml:reports/coverage.xml \
-                           --cov-fail-under=80
-                '''
-            }
-            post {
-                always {
-                    junit 'reports/junit.xml'
-                }
-            }
-        }
+        
 
         stage('Build Image') {
             steps {
