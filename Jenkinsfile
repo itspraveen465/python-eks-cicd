@@ -1,224 +1,122 @@
-
 pipeline {
+    agent { label 'ROBOSHOP' }   // agent with Python 3, Docker, AWS CLI and git
 
-    agent {
-        label 'ROBOSHOP'
+    parameters {
+        string(name: 'AWS_REGION', defaultValue: 'us-west-2', description: 'AWS region for ECR')
+        string(name: 'ECR_REPO',   defaultValue: 'myapp',     description: 'ECR repository name')
     }
 
     options {
         timestamps()
         disableConcurrentBuilds()
-        skipDefaultCheckout(true)
+        buildDiscarder(logRotator(numToKeepStr: '20'))
+        timeout(time: 30, unit: 'MINUTES')
     }
 
     environment {
-        AWS_ACCOUNT_ID = 'YOUR_AWS_ACCOUNT_ID'
-        AWS_REGION = 'YOUR_AWS_REGION'
-
-        ECR_REPOSITORY = 'python-eks-cicd'
+        AWS_CREDS_ID = 'aws-creds'   // ID of the credential stored in Jenkins
     }
 
     stages {
 
-        stage('Checkout Code from GitHub') {
-            steps {
-                echo 'Checking out code from GitHub'
-
-                checkout scm
-
-                sh '''
-                    echo "Git Commit: $(git rev-parse --short HEAD)"
-                    echo "Workspace: $WORKSPACE"
-                    ls -la
-                '''
-            }
-        }
-
-        stage('Install Dependencies') {
+        stage('Setup') {
             steps {
                 sh '''
-                    python3 --version
-
                     python3 -m venv .venv
-
                     . .venv/bin/activate
-
                     pip install --upgrade pip
-
-                    pip install -r requirements.txt
+                    pip install -r requirements.txt -r requirements-dev.txt
                 '''
             }
         }
 
-        stage('Unit Testing') {
+        stage('Lint') {
             steps {
                 sh '''
                     . .venv/bin/activate
-
-                    pytest tests/ --junitxml=test-results.xml
+                    ruff check .
+                    black --check .
                 '''
             }
+        }
 
+        stage('Test') {
+            steps {
+                sh '''
+                    . .venv/bin/activate
+                    mkdir -p reports
+                    pytest --junitxml=reports/junit.xml \
+                           --cov=app --cov-report=xml:reports/coverage.xml \
+                           --cov-fail-under=80
+                '''
+            }
             post {
                 always {
-                    junit allowEmptyResults: true,
-                          testResults: 'test-results.xml'
+                    junit 'reports/junit.xml'
                 }
             }
         }
 
-        stage('SonarQube Analysis') {
+        stage('Build Image') {
             steps {
                 script {
-                    def scannerHome = tool 'SonarScanner'
-
-                    withSonarQubeEnv('SonarQube') {
-                        sh """
-                            ${scannerHome}/bin/sonar-scanner \
-                            -Dsonar.projectKey=${SONAR_PROJECT_KEY} \
-                            -Dsonar.sources=. \
-                            -Dsonar.tests=tests \
-                            -Dsonar.exclusions=.venv/**,.git/**,**/__pycache__/**
-                        """
-                    }
+                    def sha = sh(script: 'git rev-parse --short HEAD', returnStdout: true).trim()
+                    env.IMAGE_TAG = "${sha}-${env.BUILD_NUMBER}"
                 }
-
-                echo 'COMPLETED: SonarQube Analysis'
+                sh 'docker build -t $ECR_REPO:$IMAGE_TAG .'
             }
         }
 
-        stage('SonarQube Quality Gate') {
+        stage('Scan Image') {
             steps {
-                timeout(time: 5, unit: 'MINUTES') {
+                sh '''
+                    docker run --rm \
+                      -v /var/run/docker.sock:/var/run/docker.sock \
+                      aquasec/trivy:latest image \
+                      --severity CRITICAL,HIGH --ignore-unfixed --exit-code 1 \
+                      $ECR_REPO:$IMAGE_TAG
+                '''
+            }
+        }
+
+        stage('Push to ECR') {
+            when { branch 'main' }
+            steps {
+                withCredentials([aws(credentialsId: env.AWS_CREDS_ID,
+                                     accessKeyVariable: 'AWS_ACCESS_KEY_ID',
+                                     secretKeyVariable: 'AWS_SECRET_ACCESS_KEY')]) {
                     script {
-                        def qualityGate = waitForQualityGate(
-                            abortPipeline: true
-                        )
-
-                        echo "Quality Gate Status: ${qualityGate.status}"
+                        env.ACCOUNT_ID = sh(
+                            script: 'aws sts get-caller-identity --query Account --output text',
+                            returnStdout: true).trim()
                     }
+                    sh '''
+                        export AWS_DEFAULT_REGION=$AWS_REGION
+                        REGISTRY=$ACCOUNT_ID.dkr.ecr.$AWS_REGION.amazonaws.com
+
+                        # Create the repository on first use
+                        aws ecr describe-repositories --repository-names $ECR_REPO >/dev/null 2>&1 || \
+                          aws ecr create-repository --repository-name $ECR_REPO \
+                            --image-tag-mutability IMMUTABLE \
+                            --image-scanning-configuration scanOnPush=true
+
+                        aws ecr get-login-password | docker login --username AWS --password-stdin $REGISTRY
+                        docker tag $ECR_REPO:$IMAGE_TAG $REGISTRY/$ECR_REPO:$IMAGE_TAG
+                        docker push $REGISTRY/$ECR_REPO:$IMAGE_TAG
+                        echo "Pushed $REGISTRY/$ECR_REPO:$IMAGE_TAG"
+                    '''
                 }
-
-                echo 'COMPLETED: SonarQube Quality Gate'
-            }
-        }
-
-        stage('Build Docker Image') {
-            steps {
-                sh '''
-                    docker build \
-                    -t python-eks-cicd:${BUILD_NUMBER} .
-                '''
-
-                echo 'Docker image build completed successfully'
-            }
-        }
-
-        stage('Trivy Image Scan') {
-            steps {
-                sh '''
-                    trivy image \
-                    --severity HIGH,CRITICAL \
-                    --exit-code 1 \
-                    python-eks-cicd:${BUILD_NUMBER}
-                '''
-
-                echo 'Trivy security scan completed successfully'
-            }
-        }
-
-        stage('Push Image to AWS ECR') {
-            steps {
-                sh '''
-                    set -e
-
-                    ECR_URI="${AWS_ACCOUNT_ID}.dkr.ecr.${AWS_REGION}.amazonaws.com"
-
-                    aws sts get-caller-identity
-
-                    aws ecr get-login-password \
-                    --region "${AWS_REGION}" |
-                    docker login \
-                    --username AWS \
-                    --password-stdin "${ECR_URI}"
-
-                    docker tag \
-                    python-eks-cicd:${BUILD_NUMBER} \
-                    ${ECR_URI}/${ECR_REPOSITORY}:${BUILD_NUMBER}
-
-                    docker push \
-                    ${ECR_URI}/${ECR_REPOSITORY}:${BUILD_NUMBER}
-
-                    echo "Docker image pushed to ECR successfully"
-                '''
-
-                echo 'COMPLETED: Push Image to AWS ECR'
-            }
-        }
-
-        stage('Deploy to Amazon EKS') {
-            steps {
-                sh '''
-                    set -e
-
-                    ECR_URI="${AWS_ACCOUNT_ID}.dkr.ecr.${AWS_REGION}.amazonaws.com"
-
-                    IMAGE_URI="${ECR_URI}/${ECR_REPOSITORY}:${BUILD_NUMBER}"
-
-                    aws eks update-kubeconfig \
-                    --region "${AWS_REGION}" \
-                    --name "${EKS_CLUSTER_NAME}"
-
-                    echo "Checking EKS cluster nodes"
-
-                    kubectl get nodes
-
-                    echo "Deploying application to EKS"
-
-                    kubectl -n "${K8S_NAMESPACE}" set image \
-                    deployment/python-app \
-                    python-app="${IMAGE_URI}"
-
-                    echo "Waiting for deployment rollout"
-
-                    kubectl -n "${K8S_NAMESPACE}" rollout status \
-                    deployment/python-app \
-                    --timeout=300s
-
-                    echo "Checking application pods"
-
-                    kubectl -n "${K8S_NAMESPACE}" get pods
-
-                    kubectl -n "${K8S_NAMESPACE}" get services
-                '''
-
-                echo 'COMPLETED: Deploy to Amazon EKS'
             }
         }
     }
 
     post {
-
-        success {
-            echo '''
-            =========================================
-                 CI/CD PIPELINE SUCCESSFUL
-            =========================================
-            SonarQube Analysis       : COMPLETED
-            SonarQube Quality Gate   : COMPLETED
-            Push Image to AWS ECR    : COMPLETED
-            Deploy to Amazon EKS    : COMPLETED
-            =========================================
-            '''
-        }
-
-        failure {
-            echo 'CI/CD PIPELINE FAILED. Please check the failed stage.'
-        }
-
         always {
-            echo "Build Number: ${BUILD_NUMBER}"
-            echo "Build Result: ${currentBuild.currentResult}"
+            sh 'docker rmi -f $ECR_REPO:$IMAGE_TAG || true'
+            cleanWs()
+        }
+        failure {
+            echo 'Pipeline failed. Check the stage logs above.'
         }
     }
 }
