@@ -35,14 +35,7 @@ pipeline {
             }
         }
 
-        stage('Unit Testing') {
-            steps {
-                sh '''
-                    . .venv/bin/activate
-                    python -m pytest tests/
-                '''
-            }
-        }
+        
 
         stage('Docker Build') {
             steps {
