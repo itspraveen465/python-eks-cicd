@@ -50,7 +50,10 @@ pipeline {
         stage('Trivy Image Scan') {
             steps {
                 sh '''
-                    trivy image --scanners vuln --pkg-types os --exit-code 1 --severity HIGH,CRITICAL ${ECR_REPO}:${IMAGE_TAG}
+                    trivy image --scanners vuln --vuln-type os --exit-code 1 --severity HIGH,CRITICAL ${ECR_REPO}:${IMAGE_TAG}
+                    
+                    
+
                 '''
             }
         }
