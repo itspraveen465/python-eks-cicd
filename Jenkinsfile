@@ -1,83 +1,82 @@
+
 pipeline {
-    agent { label 'ROBOSHOP' }   // agent with Python 3, Docker, AWS CLI and git
-
-   
-
-    options {
-        timestamps()
-        disableConcurrentBuilds()
-        buildDiscarder(logRotator(numToKeepStr: '20'))
-        timeout(time: 30, unit: 'MINUTES')
+    agent {
+        node { label 'ROBOSHOP'}
     }
 
     environment {
-        AWS_CREDS_ID = 'aws-creds'   // ID of the credential stored in Jenkins
+        AWS_REGION = 'ap-south-1'
+        AWS_ACCOUNT_ID = '123456789012'
+        ECR_REPO = 'my-python-app'
+        IMAGE_TAG = "${BUILD_NUMBER}"
+        ECR_URL = "${AWS_ACCOUNT_ID}.dkr.ecr.${AWS_REGION}.amazonaws.com"
+    }
+
+    options {
+        timestamps()
+        disableConcurrentBuilds() 
+        timeout(time: 15, unit: 'MINUTES')
     }
 
     stages {
 
-        stage('Setup') {
+        stage('Checkout SCM') {
+            steps {
+                checkout scm
+            }
+        }
+
+        stage('Install Dependencies') {
             steps {
                 sh '''
                     python3 -m venv .venv
                     . .venv/bin/activate
-                    pip install --upgrade pip
-                    pip install -r requirements.txt 
+                    pip install -r requirements.txt
                 '''
             }
         }
 
-      
-
-        
-
-        stage('Build Image') {
+        stage('Unit Testing') {
             steps {
-                script {
-                    def sha = sh(script: 'git rev-parse --short HEAD', returnStdout: true).trim()
-                    env.IMAGE_TAG = "${sha}-${env.BUILD_NUMBER}"
-                }
-                sh 'docker build -t $ECR_REPO:$IMAGE_TAG .'
+                sh '''
+                    . .venv/bin/activate
+                    python -m pytest tests/
+                '''
             }
         }
 
-        stage('Scan Image') {
+        stage('Docker Build') {
             steps {
                 sh '''
-                    docker run --rm \
-                      -v /var/run/docker.sock:/var/run/docker.sock \
-                      aquasec/trivy:latest image \
-                      --severity CRITICAL,HIGH --ignore-unfixed --exit-code 1 \
-                      $ECR_REPO:$IMAGE_TAG
+                    docker build -t ${ECR_REPO}:${IMAGE_TAG} .
+                    docker tag ${ECR_REPO}:${IMAGE_TAG} \
+                    ${ECR_URL}/${ECR_REPO}:${IMAGE_TAG}
+                '''
+            }
+        }
+
+        stage('Trivy Image Scan') {
+            steps {
+                sh '''
+                    trivy image \
+                    --severity HIGH,CRITICAL \
+                    --exit-code 1 \
+                    ${ECR_REPO}:${IMAGE_TAG}
                 '''
             }
         }
 
         stage('Push to ECR') {
-            when { branch 'main' }
             steps {
-                withCredentials([aws(credentialsId: env.AWS_CREDS_ID,
-                                     accessKeyVariable: 'AWS_ACCESS_KEY_ID',
-                                     secretKeyVariable: 'AWS_SECRET_ACCESS_KEY')]) {
-                    script {
-                        env.ACCOUNT_ID = sh(
-                            script: 'aws sts get-caller-identity --query Account --output text',
-                            returnStdout: true).trim()
-                    }
+                withAWS(
+                    credentials: 'aws-credentials',
+                    region: "${AWS_REGION}"
+                ) {
                     sh '''
-                        export AWS_DEFAULT_REGION=$AWS_REGION
-                        REGISTRY=$ACCOUNT_ID.dkr.ecr.$AWS_REGION.amazonaws.com
+                        aws ecr get-login-password --region ${AWS_REGION} |
+                        docker login --username AWS --password-stdin ${ECR_URL}
 
-                        # Create the repository on first use
-                        aws ecr describe-repositories --repository-names $ECR_REPO >/dev/null 2>&1 || \
-                          aws ecr create-repository --repository-name $ECR_REPO \
-                            --image-tag-mutability IMMUTABLE \
-                            --image-scanning-configuration scanOnPush=true
-
-                        aws ecr get-login-password | docker login --username AWS --password-stdin $REGISTRY
-                        docker tag $ECR_REPO:$IMAGE_TAG $REGISTRY/$ECR_REPO:$IMAGE_TAG
-                        docker push $REGISTRY/$ECR_REPO:$IMAGE_TAG
-                        echo "Pushed $REGISTRY/$ECR_REPO:$IMAGE_TAG"
+                        docker push ${ECR_URL}/${ECR_REPO}:${IMAGE_TAG}
                     '''
                 }
             }
@@ -85,12 +84,12 @@ pipeline {
     }
 
     post {
-        always {
-            sh 'docker rmi -f $ECR_REPO:$IMAGE_TAG || true'
-            cleanWs()
+        success {
+            echo 'CI/CD Pipeline completed successfully!'
         }
+
         failure {
-            echo 'Pipeline failed. Check the stage logs above.'
+            echo 'CI/CD Pipeline failed. Please check Jenkins logs.'
         }
     }
 }
