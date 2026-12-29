@@ -5,9 +5,9 @@ pipeline {
     }
 
     environment {
-        AWS_REGION = 'ap-south-1'
-        AWS_ACCOUNT_ID = '123456789012'
-        ECR_REPO = 'my-python-app'
+        AWS_REGION = 'us-east-1'
+        AWS_ACCOUNT_ID = '312957452862'
+        ECR_REPO = 'roboshop/python'
         IMAGE_TAG = "${BUILD_NUMBER}"
         ECR_URL = "${AWS_ACCOUNT_ID}.dkr.ecr.${AWS_REGION}.amazonaws.com"
     }
@@ -68,15 +68,14 @@ pipeline {
 
         stage('Push to ECR') {
             steps {
-                withAWS(
-                    credentials: 'aws-credentials',
-                    region: "${AWS_REGION}"
-                ) {
+                
+                 {
                     sh '''
                         aws ecr get-login-password --region ${AWS_REGION} |
                         docker login --username AWS --password-stdin ${ECR_URL}
 
                         docker push ${ECR_URL}/${ECR_REPO}:${IMAGE_TAG}
+                        
                     '''
                 }
             }
